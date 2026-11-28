@@ -7,6 +7,7 @@ on:
 
 permissions:
   contents: write
+  actions: write
 
 concurrency:
   group: release-latest
@@ -35,32 +36,96 @@ jobs:
       - name: Build app
         run: npm run build
 
+      - name: Compute next major.minor version
+        id: ver
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          NEXT_VERSION=$(node -e '
+            const { execSync } = require("node:child_process");
+            const repo = process.env.REPO;
+            let bestMajor = -1;
+            let bestMinor = -1;
+
+            const consider = (str) => {
+              const m = String(str || "").trim().match(/^v?(\d+)\.(\d+)$/);
+              if (!m) return;
+              const maj = Number(m[1]);
+              const min = Number(m[2]);
+              if (maj > bestMajor || (maj === bestMajor && min > bestMinor)) {
+                bestMajor = maj;
+                bestMinor = min;
+              }
+            };
+
+            try {
+              const tags = execSync(`gh api --paginate "repos/${repo}/releases" --jq ".[].tag_name"`, { encoding: "utf8" });
+              for (const line of tags.split(/\r?\n/)) consider(line);
+            } catch {}
+
+            try {
+              const arts = execSync(`gh api --paginate "repos/${repo}/actions/artifacts" --jq ".artifacts[].name"`, { encoding: "utf8" });
+              for (const line of arts.split(/\r?\n/)) {
+                const m = line.trim().match(/^SlabNotes-windows-(\d+\.\d+)$/);
+                if (m) consider(m[1]);
+              }
+            } catch {}
+
+            if (bestMajor < 0) {
+              console.log("1.0");
+            } else if (bestMinor >= 9) {
+              console.log(`${bestMajor + 1}.0`);
+            } else {
+              console.log(`${bestMajor}.${bestMinor + 1}`);
+            }
+          ')
+          echo "version=$NEXT_VERSION" >> "$GITHUB_OUTPUT"
+          echo "Computed release version: $NEXT_VERSION"
+
       - name: Package installer and portable executables
-        run: npx electron-builder --win nsis portable --publish never
+        shell: bash
+        run: |
+          VER="${{ steps.ver.outputs.version }}"
+          npx electron-builder --win nsis portable --publish never \
+            -c.nsis.artifactName="SlabNotes-Setup-${VER}.exe" \
+            -c.portable.artifactName="SlabNotes-Portable-${VER}.exe"
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: "false"
 
-      - name: Upload build artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: SlabNotes-windows
-          path: |
-            release/SlabNotes-Setup-*.exe
-            release/SlabNotes-Portable.exe
-          if-no-files-found: error
-          retention-days: 30
-
-      - name: Publish latest release
+      - name: Delete previous workflow artifacts
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          # Keep only the newest build: remove the previous "latest" release and tag
-          gh release delete latest --cleanup-tag --yes || true
-          gh release create latest \
-            release/SlabNotes-Setup-*.exe \
-            release/SlabNotes-Portable.exe \
+          gh api --paginate "repos/${{ github.repository }}/actions/artifacts" --jq '.artifacts[].id' | while read -r id; do
+            [ -n "$id" ] && gh api -X DELETE "repos/${{ github.repository }}/actions/artifacts/$id" || true
+          done
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: SlabNotes-windows-${{ steps.ver.outputs.version }}
+          path: |
+            release/SlabNotes-Setup-*.exe
+            release/SlabNotes-Portable-*.exe
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Delete previous releases and publish latest
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          VER="${{ steps.ver.outputs.version }}"
+          gh release list --limit 100 --json tagName --jq '.[].tagName' | while read -r tag; do
+            [ -n "$tag" ] && gh release delete "$tag" --cleanup-tag --yes || true
+          done
+          gh release create "v${VER}" \
+            "release/SlabNotes-Setup-${VER}.exe" \
+            "release/SlabNotes-Portable-${VER}.exe" \
             --target "${{ github.sha }}" \
-            --title "SlabNotes (latest build)" \
-            --notes "Automated build from commit ${{ github.sha }} on main. Download SlabNotes-Setup-*.exe to install, or SlabNotes-Portable.exe to run without installing." \
+            --title "SlabNotes v${VER}" \
+            --notes "Automated build v${VER} from commit ${{ github.sha }} on main. Download SlabNotes-Setup-${VER}.exe to install, or SlabNotes-Portable-${VER}.exe to run without installing." \
             --latest
