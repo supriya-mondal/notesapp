@@ -1,0 +1,66 @@
+name: Build and Release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-latest
+  cancel-in-progress: true
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run tests
+        run: npm test
+
+      - name: Build app
+        run: npm run build
+
+      - name: Package installer and portable executables
+        run: npx electron-builder --win nsis portable --publish never
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: SlabNotes-windows
+          path: |
+            release/SlabNotes-Setup-*.exe
+            release/SlabNotes-Portable.exe
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish latest release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # Keep only the newest build: remove the previous "latest" release and tag
+          gh release delete latest --cleanup-tag --yes || true
+          gh release create latest \
+            release/SlabNotes-Setup-*.exe \
+            release/SlabNotes-Portable.exe \
+            --target "${{ github.sha }}" \
+            --title "SlabNotes (latest build)" \
+            --notes "Automated build from commit ${{ github.sha }} on main. Download SlabNotes-Setup-*.exe to install, or SlabNotes-Portable.exe to run without installing." \
+            --latest
